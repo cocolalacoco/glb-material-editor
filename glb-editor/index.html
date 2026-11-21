@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GLB 材质编辑器</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="brand">
+      <span class="brand-mark">GLB</span>
+      <span class="brand-text">材质编辑器</span>
+    </div>
+    <div class="toolbar-actions">
+      <button id="btnOpen" class="btn btn-primary" title="选择本地 .glb 文件">导入 GLB</button>
+      <button id="btnFix" class="btn" title="移除 SpecGloss 扩展、修正 alphaMode、补齐 baseColorFactor" disabled>一键修复材质</button>
+      <button id="btnReset" class="btn" disabled title="重置相机视角">重置视角</button>
+      <button id="btnExport" class="btn btn-accent" title="导出修改后的 glb 文件" disabled>导出 GLB</button>
+    </div>
+    <input type="file" id="fileInput" accept=".glb" hidden>
+  </header>
+
+  <main class="layout">
+    <section class="viewport-wrap">
+      <div id="viewport" class="viewport">
+        <div id="emptyHint" class="empty-hint">
+          <div class="empty-icon">⬡</div>
+          <div class="empty-title">未加载模型</div>
+          <div class="empty-sub">点击「导入 GLB」或直接把 .glb 文件拖到这里</div>
+        </div>
+        <div id="loading" class="loading-mask hidden">
+          <div class="spinner"></div>
+          <div id="loadingText">正在解析模型…</div>
+        </div>
+        <div id="dropOverlay" class="drop-overlay hidden">松开以载入 GLB</div>
+        <label class="grid-toggle" title="显示/隐藏参考网格（仅预览，不会写入导出文件）">
+          <input type="checkbox" id="showGrid"> 显示网格
+        </label>
+      </div>
+      <div id="stats" class="stats-bar hidden">
+        <span>文件：<b id="statFile">-</b></span>
+        <span>材质：<b id="statMat">0</b></span>
+        <span>网格：<b id="statMesh">0</b></span>
+        <span>大小：<b id="statSize">-</b></span>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <h2>材质列表</h2>
+        <span id="matCount" class="badge">0</span>
+      </div>
+      <div class="search-wrap">
+        <input type="text" id="search" placeholder="搜索材质名称…" disabled>
+      </div>
+      <div id="materialList" class="material-list">
+        <div class="list-empty">导入模型后在此编辑材质</div>
+      </div>
+      <div class="sidebar-foot">
+        <label class="check-row" title="透明贴图材质白名单，逗号分隔">
+          <span>镂空材质名</span>
+          <input type="text" id="transparentNames" value="_2,logo,银杏,未标题-1#1,wire_1">
+        </label>
+        <div class="foot-note">修复时仅这些名称的材质保留 MASK（镂空），其余改为 OPAQUE。</div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="statusbar">
+    <span id="status">就绪</span>
+    <span class="status-right">颜色采用 sRGB 数值直读直写，与 glTF baseColorFactor 保持一致</span>
+  </footer>
+
+  <script src="vendor/three.min.js"></script>
+  <script src="vendor/controls_OrbitControls.js"></script>
+  <script src="vendor/loaders_GLTFLoader.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
