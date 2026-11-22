@@ -221,3 +221,17 @@ body {
   padding: 0 14px; font-size: 11px; color: var(--text-dim);
 }
 .status-right { color: #6f727b; }
+
+/* ---------- preset panel (设置方案) ---------- */
+.preset-panel {
+  flex: 0 0 auto; padding: 10px 12px 12px;
+  border-top: 1px solid var(--border); background: var(--bg-3);
+}
+.preset-head { display: flex; align-items: center; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.preset-badge {
+  margin-left: auto; font-size: 10px; font-weight: 400; color: var(--accent);
+  background: #233a52; border-radius: 4px; padding: 2px 6px;
+}
+.preset-note { font-size: 10.5px; color: #8b8e97; line-height: 1.5; margin-bottom: 9px; }
+.preset-actions { display: flex; gap: 8px; }
+.btn-sm { flex: 1; padding: 6px 8px; font-size: 12px; }

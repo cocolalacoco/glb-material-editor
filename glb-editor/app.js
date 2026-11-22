@@ -473,6 +473,96 @@
     setStatus('已导出：' + a.download);
   }
 
+  /* ---------------- 设置方案：导出 / 导入（跨 GLB 复用） ---------------- */
+  function exportPreset() {
+    if (!state.json) { setStatus('请先导入 GLB 文件'); return; }
+    var mats = state.json.materials || [];
+    var list = mats.map(function (m) {
+      var c = getBaseColor(m);
+      return {
+        name: m.name || '',
+        baseColorFactor: [c[0], c[1], c[2], (c[3] === undefined ? 1 : c[3])],
+        metallicFactor: getFactor(m, 'metallicFactor', 1),
+        roughnessFactor: getFactor(m, 'roughnessFactor', 1),
+        alphaMode: m.alphaMode || 'OPAQUE',
+        alphaCutoff: (m.alphaCutoff === undefined ? null : m.alphaCutoff),
+        doubleSided: !!m.doubleSided
+      };
+    });
+    var preset = {
+      format: 'glb-material-preset',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      sourceFile: state.fileName,
+      materialCount: mats.length,
+      transparentNames: $('transparentNames').value,
+      materials: list
+    };
+    var text = '\ufeff' + JSON.stringify(preset, null, 2);
+    var blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = (state.fileName || 'model') + '_材质设置.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    setStatus('已导出设置方案：' + list.length + ' 个材质');
+  }
+
+  function importPreset(file) {
+    if (!file) return;
+    if (!state.json) { setStatus('请先导入 GLB 文件，再应用设置方案'); return; }
+    var fr = new FileReader();
+    fr.onload = function (e) {
+      var preset;
+      try {
+        preset = JSON.parse(String(e.target.result).replace(/^\uFEFF/, ''));
+      } catch (err) {
+        setStatus('导入失败：不是有效的 JSON 文件');
+        alert('配置文件不是有效的 JSON：\n' + err.message);
+        return;
+      }
+      if (!preset || !Array.isArray(preset.materials)) {
+        setStatus('导入失败：配置格式不正确');
+        alert('配置文件格式不正确：缺少 materials 数组。');
+        return;
+      }
+      var byName = {};
+      preset.materials.forEach(function (pm) {
+        if (pm && typeof pm.name === 'string') byName[pm.name] = pm;
+      });
+      var mats = state.json.materials || [];
+      var matched = 0, unmatched = [];
+      mats.forEach(function (m, i) {
+        var pm = byName[m.name];
+        if (!pm) { unmatched.push(m.name || ('<未命名' + i + '>')); return; }
+        if (Array.isArray(pm.baseColorFactor) && pm.baseColorFactor.length >= 3) {
+          setBaseColor(m, pm.baseColorFactor);
+        }
+        if (!m.pbrMetallicRoughness) m.pbrMetallicRoughness = {};
+        if (pm.metallicFactor !== undefined) m.pbrMetallicRoughness.metallicFactor = pm.metallicFactor;
+        if (pm.roughnessFactor !== undefined) m.pbrMetallicRoughness.roughnessFactor = pm.roughnessFactor;
+        if (pm.alphaMode !== undefined) m.alphaMode = pm.alphaMode;
+        if (pm.alphaCutoff !== undefined && pm.alphaCutoff !== null) m.alphaCutoff = pm.alphaCutoff;
+        else if (m.alphaMode === 'MASK' && m.alphaCutoff === undefined) m.alphaCutoff = 0.5;
+        if (pm.doubleSided !== undefined) m.doubleSided = !!pm.doubleSided;
+        matched++;
+      });
+      if (typeof preset.transparentNames === 'string') $('transparentNames').value = preset.transparentNames;
+      renderMaterials();
+      var rebuilt = buildGLB(state.json, state.chunks);
+      state.rawBuffer = rebuilt.buffer.slice(rebuilt.byteOffset, rebuilt.byteOffset + rebuilt.byteLength);
+      loadPreview(state.rawBuffer);
+      var msg = '已应用设置方案：匹配 ' + matched + ' 个材质';
+      if (unmatched.length) msg += '，未匹配 ' + unmatched.length + ' 个（' + unmatched.slice(0, 3).join('、') + (unmatched.length > 3 ? '…' : '') + '）';
+      setStatus(msg);
+    };
+    fr.onerror = function () { setStatus('设置方案读取失败'); };
+    fr.readAsText(file, 'utf-8');
+  }
+
   /* ---------------- 工具 ---------------- */
   function setLoading(on, text) {
     $('loading').classList.toggle('hidden', !on);
@@ -493,6 +583,12 @@
   $('search').addEventListener('input', applySearch);
   $('showGrid').addEventListener('change', function () {
     if (state.grid) state.grid.visible = this.checked;
+  });
+  $('btnExportPreset').addEventListener('click', exportPreset);
+  $('btnImportPreset').addEventListener('click', function () { $('presetInput').click(); });
+  $('presetInput').addEventListener('change', function (e) {
+    importPreset(e.target.files[0]);
+    e.target.value = '';
   });
 
   var vp = $('viewport');
