@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GLB 材质编辑器</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="brand">
+      <span class="brand-mark">GLB</span>
+      <span class="brand-text">材质编辑器</span>
+    </div>
+    <div class="toolbar-actions">
+      <button id="btnOpen" class="btn btn-primary" title="选择本地 .glb 文件">导入 GLB</button>
+      <button id="btnFix" class="btn" title="移除 SpecGloss 扩展、修正 alphaMode、补齐 baseColorFactor" disabled>一键修复材质</button>
+      <button id="btnReset" class="btn" disabled title="重置相机视角">重置视角</button>
+      <button id="btnExport" class="btn btn-accent" title="导出修改后的 glb 文件" disabled>导出 GLB</button>
+    </div>
+    <input type="file" id="fileInput" accept=".glb" hidden>
+  </header>
+
+  <main class="layout">
+    <section class="viewport-wrap">
+      <div id="viewport" class="viewport">
+        <div id="emptyHint" class="empty-hint">
+          <div class="empty-icon">⬡</div>
+          <div class="empty-title">未加载模型</div>
+          <div class="empty-sub">点击「导入 GLB」或直接把 .glb 文件拖到这里</div>
+        </div>
+        <div id="loading" class="loading-mask hidden">
+          <div class="spinner"></div>
+          <div id="loadingText">正在解析模型…</div>
+        </div>
+        <div id="dropOverlay" class="drop-overlay hidden">松开以载入 GLB</div>
+        <label class="grid-toggle" title="显示/隐藏参考网格（仅预览，不会写入导出文件）">
+          <input type="checkbox" id="showGrid"> 显示网格
+        </label>
+      </div>
+      <div id="stats" class="stats-bar hidden">
+        <span>文件：<b id="statFile">-</b></span>
+        <span>材质：<b id="statMat">0</b></span>
+        <span>网格：<b id="statMesh">0</b></span>
+        <span>大小：<b id="statSize">-</b></span>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <h2>材质列表</h2>
+        <span id="matCount" class="badge">0</span>
+      </div>
+      <div class="search-wrap">
+        <input type="text" id="search" placeholder="搜索材质名称…" disabled>
+      </div>
+      <div id="materialList" class="material-list">
+        <div class="list-empty">导入模型后在此编辑材质</div>
+      </div>
+      <!-- 镂空白名单不再在界面显示，但保留输入框，供修复材质 / 设置方案读写 -->
+      <input type="hidden" id="transparentNames" value="_2,logo,银杏,未标题-1#1,wire_1">
+
+      <div class="panel-resizer" data-target="presetPanel" title="拖动调整上方区域与本模块的高度"><span class="rz-grip"></span></div>
+      <div class="preset-panel" id="presetPanel">
+        <div class="preset-head">设置方案 <span class="preset-badge">跨文件复用</span></div>
+        <div class="preset-note">导出当前全部材质参数与镂空白名单为 .json 文件；在其他 GLB 中导入，按材质名自动套用。</div>
+        <div class="preset-actions">
+          <button id="btnExportPreset" class="btn btn-sm" title="保存当前所有设置为配置文件">导出设置</button>
+          <button id="btnImportPreset" class="btn btn-sm" title="从配置文件应用设置到当前模型">导入设置</button>
+        </div>
+        <input type="file" id="presetInput" accept=".json,application/json" hidden>
+      </div>
+
+      <div class="panel-resizer" data-target="facePanel" title="拖动调整上方区域与本模块的高度"><span class="rz-grip"></span></div>
+      <div class="face-panel" id="facePanel">
+        <div class="face-head">面朝向 <span class="face-badge">SU 室内视角</span></div>
+        <div class="face-note">解决 SU 模型从室内看面消失的问题。「双面显示」仅改材质，从室内外均可见；「翻转朝向」反转三角面绕序与法线，使原本朝外的面朝内。</div>
+        <div class="face-actions">
+          <button id="btnDoubleSide" class="btn btn-sm" title="所有材质设为双面，室内外均可见">双面显示</button>
+          <button id="btnSingleSide" class="btn btn-sm" title="恢复所有材质为单面显示">恢复单面</button>
+        </div>
+        <div class="face-actions face-actions-2">
+          <button id="btnFlipFaces" class="btn btn-sm btn-warn" title="反转全部三角面的绕序与法线，使面朝内">翻转面朝向</button>
+        </div>
+      </div>
+      <div class="panel-resizer" data-target="bbPanel" title="拖动调整上方区域与本模块的高度"><span class="rz-grip"></span></div>
+      <div class="face-panel" id="bbPanel">
+        <div class="face-head">Billboard 贴片 <span class="face-badge">导入即生效</span></div>
+        <div class="face-note">在 SU 中给需要面向镜头的<b>组件</b>加前缀命名（如 <b>BB_树1</b>，不区分大小写）。导入 GLB 后，这些贴片会<b>自动</b>在左侧视口正对镜头——<b>无需任何额外操作</b>。固定绕竖直轴（SU 蓝色轴），植物保持竖直。</div>
+        <label class="bb-row"><span>组件名前缀</span>
+          <input type="text" id="bbPrefix" value="BB_" title="组件名前缀，不区分大小写；留空按 BB_ 处理。如 BB_、bb_、Billboard_">
+        </label>
+        <label class="check-row bb-preview-row" title="关闭后贴片恢复原始朝向，仅影响预览，不改导出文件">
+          <input type="checkbox" id="bbPreview" checked> <span>视口实时面向镜头</span>
+        </label>
+        <div class="face-actions">
+          <button id="btnBBMatch" class="btn btn-sm" title="重新识别视口中的 BB_ 前缀组件">重新识别</button>
+          <button id="bbExport" class="btn btn-sm btn-accent" title="写入 Billboard 标记并导出 GLB，供 Babylon 等查看器生效" disabled>标记并导出</button>
+        </div>
+        <div id="bbResult" class="bb-result">导入模型后自动识别并显示结果。</div>
+        <details class="bb-help">
+          <summary>在其他 Babylon.js 查看器中使用</summary>
+          <ol>
+            <li>点「标记并导出」得到带标记的 GLB，在查看器中加载后调用 <code>applyGLBBillboards(scene);</code>。</li>
+            <li>或直接用 <code>applyBillboardsByPrefix(scene, "BB_");</code> 按前缀生效，无需打标。</li>
+            <li>查看器脚本见同目录 <code>babylon-billboard.js</code>。</li>
+          </ol>
+        </details>
+        <button id="btnGetViewer" class="btn btn-sm btn-block" title="下载 Babylon.js 查看器页面，拖入 GLB 也可看到面向镜头效果">下载 Babylon 查看器.html（可选）</button>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="statusbar">
+    <span id="status">就绪</span>
+    <span class="status-right">颜色采用 sRGB 数值直读直写，与 glTF baseColorFactor 保持一致</span>
+  </footer>
+
+  <script src="vendor/three.min.js"></script>
+  <script src="vendor/controls_OrbitControls.js"></script>
+  <script src="vendor/loaders_GLTFLoader.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

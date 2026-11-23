@@ -16,6 +16,8 @@
     fileName: '',
     modelRoot: null,
     matMap: {},          // 材质名 -> three 材质数组
+    bbObjs: [],          // Billboard 预览目标 [{ obj, origQ }]
+    bbPreview: false,    // 预览开关
     scene: null, camera: null, renderer: null, controls: null
   };
 
@@ -149,7 +151,131 @@
     }
     window.addEventListener('resize', resize);
     resize();
-    (function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
+    (function loop() {
+      requestAnimationFrame(loop);
+      controls.update();
+      updateBillboardPreview();
+      renderer.render(scene, camera);
+    })();
+  }
+
+  // 朝向固定为竖直轴：对应 SU 软件蓝色轴 = GLB/glTF 的 Y 轴 = Babylon BILLBOARDMODE_Y(2)。
+  // 贴片保持竖直，只绕竖直轴水平转向镜头（植物/树木贴片标准做法）。
+  var BB_MODE = 2;
+  function bbModeValue() { return BB_MODE; }
+  function bbModeLabel() { return '竖直轴（SU 蓝轴）'; }
+
+  // 设置对象的世界朝向，并抵消父级旋转（让 billboard 不受模型根/祖先旋转影响）
+  function setWorldQuatIgnoringParent(obj, worldQ) {
+    if (obj.parent) {
+      var pq = new THREE.Quaternion();
+      obj.parent.getWorldQuaternion(pq);
+      obj.quaternion.copy(pq.invert().multiply(worldQ));
+    } else {
+      obj.quaternion.copy(worldQ);
+    }
+  }
+
+  // 在 three.js 预览中让带前缀的贴片实时面向镜头（仅影响预览，不改导出数据）
+  // 关键修复：不能把世界姿态整个替换成「绕 Y 轴旋转」，那隐含假设贴片「上方=局部+Y、正面=局部+Z」。
+  // 但 SU/SimLab 导出的贴片常见「上方=局部+Z、正面=局部-Y」，直接替换会把贴片放倒/侧翻。
+  // 正确做法：保留对象加载时的原始世界姿态 origWorldQuat，只叠加一个绕世界 Y 轴的增量角，
+  // 使贴片「真实的正面法线」的水平投影指向相机。因为只绕世界 Y 轴转，贴片始终竖直。
+  function updateBillboardPreview() {
+    if (!state.bbPreview || !state.bbObjs.length || !state.camera) return;
+    var YAXIS = new THREE.Vector3(0, 1, 0);
+    for (var i = 0; i < state.bbObjs.length; i++) {
+      var rec = state.bbObjs[i];
+      var o = rec.obj;
+      var wp = new THREE.Vector3();
+      o.getWorldPosition(wp);
+      // 原始姿态下的正面法线（世界空间），投影到水平面
+      var front = rec.frontWorld ? rec.frontWorld.clone() : new THREE.Vector3(0, 0, 1);
+      front.y = 0;
+      if (front.lengthSq() < 1e-9) front.set(0, 0, 1);
+      front.normalize();
+      // 从贴片指向相机的水平方向
+      var toCam = new THREE.Vector3(state.camera.position.x - wp.x, 0, state.camera.position.z - wp.z);
+      if (toCam.lengthSq() < 1e-9) continue;
+      toCam.normalize();
+      // 绕 Y 轴把 front 旋到 toCam 的增量角：θ = atan2(cross.y, dot)
+      var crossY = front.z * toCam.x - front.x * toCam.z;
+      var dot = front.x * toCam.x + front.z * toCam.z;
+      var theta = Math.atan2(crossY, dot);
+      var yawQ = new THREE.Quaternion().setFromAxisAngle(YAXIS, theta);
+      // 目标世界姿态 = 绕Y增量 × 原始世界姿态（保留贴片自身竖直轴向）
+      var targetWorldQ = yawQ.multiply(rec.origWorldQuat);
+      setWorldQuatIgnoringParent(o, targetWorldQ);
+    }
+  }
+
+  // 推断一个 mesh 的「正面法线」（局部空间）：优先取 NORMAL 属性的平均法线，
+  // 若法线接近 0 则用包围盒最薄轴。返回局部向量，调用时再变换到世界。
+  function inferFrontLocal(mesh) {
+    var geo = mesh && mesh.geometry;
+    if (!geo) return new THREE.Vector3(0, 0, 1);
+    var nrm = geo.attributes && geo.attributes.normal;
+    if (nrm && nrm.count) {
+      var sx = 0, sy = 0, sz = 0, step = Math.max(1, Math.floor(nrm.count / 256));
+      for (var i = 0; i < nrm.count; i += step) {
+        sx += nrm.getX(i); sy += nrm.getY(i); sz += nrm.getZ(i);
+      }
+      var v = new THREE.Vector3(sx, sy, sz);
+      if (v.lengthSq() > 1e-9) return v.normalize();
+    }
+    return new THREE.Vector3(0, 0, 1);
+  }
+
+  // 按前缀收集预览目标 three 对象（自身或祖先名带前缀），并保存原始朝向以便还原
+  // 导入模型后自动收集并自动开启 billboard 预览（无需手动勾选）——「导入后直接看」。
+  function collectBillboardObjs() {
+    state.bbObjs = [];
+    var cb = $('bbPreview');
+    if (!state.modelRoot || !state.json || !state.json.nodes) {
+      state.bbPreview = false;
+      if (cb) cb.checked = false;
+      return;
+    }
+    var prefix = bbPrefix();
+    // three.js 加载 GLB 后保留节点名（重名会加后缀，但前缀仍在）。直接按前缀匹配
+    // 对象自身或祖先名，与 glTF 侧识别规则保持一致，且不受重名重命名影响。
+    state.modelRoot.traverse(function (o) {
+      var cur = o, hit = false, g = 0;
+      while (cur && g++ < 1000) {
+        if (nameHasPrefix(cur.name, prefix)) { hit = true; break; }
+        if (cur === state.modelRoot) break;
+        cur = cur.parent;
+      }
+      if (hit && (o.isMesh || o.children && o.children.length === 0)) {
+        // 记录加载时的原始世界姿态，以及「正面法线」在世界空间的方向。
+        // billboard 时只在此基础上叠加绕世界 Y 的旋转，保留贴片自身竖直轴向。
+        var origWorldQuat = new THREE.Quaternion();
+        o.getWorldQuaternion(origWorldQuat);
+        var frontLocal = inferFrontLocal(o);
+        var frontWorld = frontLocal.clone().applyQuaternion(origWorldQuat);
+        state.bbObjs.push({
+          obj: o,
+          origQ: o.quaternion.clone(),
+          origWorldQuat: origWorldQuat,
+          frontWorld: frontWorld
+        });
+      }
+    });
+    // 命中前缀组件即自动开启视口 billboard 预览
+    if (state.bbObjs.length) {
+      state.bbPreview = true;
+      if (cb) cb.checked = true;
+    } else {
+      state.bbPreview = false;
+      if (cb) cb.checked = false;
+    }
+  }
+
+  function toggleBillboardPreview(on) {
+    state.bbPreview = !!on;
+    if (!on) {
+      state.bbObjs.forEach(function (o) { o.obj.quaternion.copy(o.origQ); });
+    }
   }
 
   function clearModel() {
@@ -187,6 +313,9 @@
       var maxDim = Math.max(size.x, size.y, size.z) || 1;
       state.scene.add(root);
       state.modelRoot = root;
+      collectBillboardObjs();
+      // 导入后自动识别 BB_ 前缀组件：更新结果提示并启用「标记并导出」（导入后直接看，无需手动点识别）
+      if (typeof doMatchBillboard === 'function') doMatchBillboard();
       // 参考网格贴合模型底部，尺寸取水平最大跨度并向上取整到整十
       updateGrid(size, center);
       fitCamera(maxDim);
@@ -432,6 +561,7 @@
       state.chunks = parsed.chunks;
       state.rawBuffer = buffer;
       state.fileName = name.replace(/\.glb$/i, '');
+      bbTargets = []; $('bbExport').disabled = true; $('bbResult').textContent = '导入模型后点「识别组件」确认目标。';
       $('emptyHint').classList.add('hidden');
       $('stats').classList.remove('hidden');
       $('statFile').textContent = name;
@@ -563,6 +693,233 @@
     fr.readAsText(file, 'utf-8');
   }
 
+  /* ---------------- 面朝向：双面显示 / 翻转几何绕序 ---------------- */
+  function setAllDoubleSided(value) {
+    if (!state.json) { setStatus('请先导入 GLB 文件'); return; }
+    var mats = state.json.materials || [];
+    var n = 0;
+    mats.forEach(function (m) { m.doubleSided = value; n++; });
+    // 同步预览中的 three 材质（无需重建几何）
+    mats.forEach(function (m, i) { applyMaterialToThree(i); });
+    renderMaterials();
+    var rebuilt = buildGLB(state.json, state.chunks);
+    state.rawBuffer = rebuilt.buffer.slice(rebuilt.byteOffset, rebuilt.byteOffset + rebuilt.byteLength);
+    setStatus('已将全部 ' + n + ' 个材质设为' + (value ? '双面显示' : '单面显示'));
+  }
+
+  function compBytes(ct) {
+    if (ct === 5120 || ct === 5121) return 1;
+    if (ct === 5122 || ct === 5123) return 2;
+    if (ct === 5125 || ct === 5126) return 4;
+    return 0;
+  }
+  function typeComps(t) {
+    return ({ SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 })[t] || 0;
+  }
+  function accInfo(json, ai) {
+    var acc = json.accessors[ai];
+    if (!acc || acc.bufferView === undefined) return null;
+    var bv = json.bufferViews[acc.bufferView];
+    if (!bv) return null;
+    var cb = compBytes(acc.componentType), nc = typeComps(acc.type);
+    var elem = cb * nc;
+    if (!elem) return null;
+    return {
+      acc: acc, cb: cb, nc: nc, elem: elem,
+      stride: bv.byteStride || elem,
+      start: (bv.byteOffset || 0) + (acc.byteOffset || 0)
+    };
+  }
+  function swapElems(bin, info, i, j) {
+    var oi = info.start + i * info.stride, oj = info.start + j * info.stride;
+    for (var k = 0; k < info.elem; k++) {
+      var t = bin[oi + k]; bin[oi + k] = bin[oj + k]; bin[oj + k] = t;
+    }
+  }
+  function negateFloats(bin, info, compIndex) {
+    if (info.acc.componentType !== 5126) return;
+    var dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+    var from = (compIndex < 0 || compIndex >= info.nc) ? 0 : compIndex;
+    var to = (compIndex < 0 || compIndex >= info.nc) ? info.nc - 1 : compIndex;
+    for (var i = 0; i < info.acc.count; i++) {
+      for (var c = from; c <= to; c++) {
+        var off = info.start + i * info.stride + c * 4;
+        if (off + 4 <= bin.length) dv.setFloat32(off, -dv.getFloat32(off, true), true);
+      }
+    }
+  }
+
+  function flipFaceOrientation() {
+    if (!state.json || !state.json.meshes) { setStatus('请先导入 GLB 文件'); return; }
+    var binChunk = null;
+    for (var ci = 0; ci < state.chunks.length; ci++) {
+      if (state.chunks[ci].type === BIN_TYPE) { binChunk = state.chunks[ci]; break; }
+    }
+    if (!binChunk) { setStatus('该 GLB 没有 BIN 数据块，无法翻转'); return; }
+    var bin = binChunk.data, json = state.json;
+    var swapped = {}, negated = {};
+    var primCount = 0, triCount = 0;
+
+    function doSwap(ai) {
+      var info = accInfo(json, ai);
+      if (!info) return 0;
+      var cnt = 0;
+      if (!swapped[ai]) {
+        for (var t = 0; t + 2 < info.acc.count; t += 3) { swapElems(bin, info, t + 1, t + 2); cnt++; }
+        swapped[ai] = true;
+      }
+      return cnt;
+    }
+    function doNegate(ai, ci) {
+      var key = ai + ':' + ci;
+      if (negated[key]) return;
+      var info = accInfo(json, ai);
+      if (!info) return;
+      negateFloats(bin, info, ci);
+      negated[key] = true;
+    }
+
+    try {
+      (json.meshes || []).forEach(function (mesh) {
+        (mesh.primitives || []).forEach(function (prim) {
+          var mode = (prim.mode === undefined ? 4 : prim.mode);
+          if (mode !== 4) return; // 仅处理三角面
+          primCount++;
+          if (prim.indices !== undefined) {
+            triCount += doSwap(prim.indices);
+          } else {
+            var posInfo = null;
+            Object.keys(prim.attributes || {}).forEach(function (k) {
+              var ai = prim.attributes[k];
+              var n = doSwap(ai);
+              if (k === 'POSITION') { posInfo = accInfo(json, ai); triCount += n; }
+            });
+          }
+          var attr = prim.attributes || {};
+          if (attr.NORMAL !== undefined) doNegate(attr.NORMAL, -1);
+          if (attr.TANGENT !== undefined) doNegate(attr.TANGENT, 3);
+        });
+      });
+    } catch (err) {
+      setStatus('翻转失败：' + err.message);
+      return;
+    }
+
+    if (!primCount) { setStatus('该模型没有三角面图元，无法翻转'); return; }
+    var rebuilt = buildGLB(json, state.chunks);
+    state.rawBuffer = rebuilt.buffer.slice(rebuilt.byteOffset, rebuilt.byteOffset + rebuilt.byteLength);
+    setStatus('已翻转 ' + primCount + ' 个图元 / 约 ' + triCount + ' 个三角面（再点一次可还原）');
+    loadPreview(state.rawBuffer, function () { setStatus('已翻转 ' + triCount + ' 个三角面的朝向，并更新预览'); });
+  }
+
+  /* ---------------- Billboard 贴片：按组件名前缀（默认 BB_，不区分大小写）识别并写入标记 ---------------- */
+  var bbTargets = []; // 命中的带 mesh 的 node 索引
+
+  // 组件名前缀，不区分大小写；默认 BB_。支持自定义（如 BILLBOARD_）
+  function bbPrefix() {
+    return (($('bbPrefix').value || '').trim() || 'BB_').toLowerCase();
+  }
+
+  // 判定节点名是否以前缀开头（不区分大小写）
+  function nameHasPrefix(name, prefix) {
+    if (!name) return false;
+    return String(name).toLowerCase().indexOf(prefix) === 0;
+  }
+
+  // 识别规则：节点自身/祖先节点名带前缀 → 该组件整个子树内的 mesh 全部命中。
+  // 命名示例（SU 组件名）：BB_树1 / bb_草丛 / Bb_植物-02（前缀不区分大小写，xxx 为自定义名）
+  function findBillboardTargets() {
+    if (!state.json || !state.json.nodes) return [];
+    var nodes = state.json.nodes;
+    var prefix = bbPrefix();
+    var parent = {};
+    nodes.forEach(function (n, i) {
+      (n.children || []).forEach(function (c) { parent[c] = i; });
+    });
+    // 该节点或其任一祖先是否带前缀
+    function inPrefab(idx) {
+      var cur = idx, guard = 0;
+      while (cur !== undefined && guard++ < 1000) {
+        if (nameHasPrefix(nodes[cur] && nodes[cur].name, prefix)) return true;
+        cur = parent[cur];
+      }
+      return false;
+    }
+    function collectMeshNodes(idx, set, guard) {
+      if (guard > 20000) return;
+      var n = nodes[idx];
+      if (!n) return;
+      if (n.mesh !== undefined) set[idx] = true;
+      (n.children || []).forEach(function (c) { collectMeshNodes(c, set, guard + 1); });
+    }
+    var targets = {};
+    nodes.forEach(function (n, i) {
+      if (inPrefab(i)) collectMeshNodes(i, targets, 0);
+    });
+    return Object.keys(targets).map(Number);
+  }
+
+  function doMatchBillboard() {
+    if (!state.json) { setStatus('请先导入 GLB 文件'); return; }
+    bbTargets = findBillboardTargets();
+    var prefix = bbPrefix();
+    var mode = bbModeValue();
+    if (!bbTargets.length) {
+      $('bbResult').innerHTML = '未找到以 <b>' + escapeHtml(prefix) + '</b> 开头的组件。<br>请在 SU 中给贴片组件加此前缀（如 BB_树）后重新导出。';
+      $('bbExport').disabled = true;
+      setStatus('Billboard 匹配：0 个网格');
+      return;
+    }
+    // 汇总命中的组件名（前缀节点名），便于确认
+    var nodes = state.json.nodes;
+    var comps = {};
+    bbTargets.forEach(function (i) {
+      var n = nodes[i];
+      if (n && nameHasPrefix(n.name, prefix)) comps[n.name] = true;
+      // 前缀在祖先节点上时，找到最近的那个祖先名
+      var p = parentOf(i), guard = 0;
+      while (p !== undefined && guard++ < 1000) {
+        if (nameHasPrefix(nodes[p] && nodes[p].name, prefix)) { comps[nodes[p].name] = true; break; }
+        p = parentOf(p);
+      }
+    });
+    var names = Object.keys(comps);
+    $('bbResult').innerHTML = '<b style="color:#7fdda0">✓ 已自动生效</b>：' + bbTargets.length + ' 个网格正对镜头（' + bbModeLabel() + '）<br>组件：'
+      + escapeHtml(names.slice(0, 10).join('、')) + (names.length > 10 ? ' 等 ' + names.length + ' 个' : '');
+    $('bbExport').disabled = false;
+    setStatus('Billboard 已自动生效：' + bbTargets.length + ' 个网格正对镜头（' + bbModeLabel() + '）');
+  }
+
+  // 节点父索引（供组件名汇总用）
+  function parentOf(idx) {
+    var nodes = state.json.nodes;
+    for (var i = 0; i < nodes.length; i++) {
+      if ((nodes[i].children || []).indexOf(idx) >= 0) return i;
+    }
+    return undefined;
+  }
+
+  function exportBillboardGLB() {
+    if (!bbTargets.length) { doMatchBillboard(); if (!bbTargets.length) return; }
+    var mode = bbModeValue();
+    bbTargets.forEach(function (i) {
+      var node = state.json.nodes[i];
+      if (!node.extras) node.extras = {};
+      node.extras.billboard = true;
+      node.extras.billboardMode = mode;   // 1=X, 2=Y, 4=Z, 7=ALL（Babylon billboardMode 常量）
+    });
+    var rebuilt = buildGLB(state.json, state.chunks);
+    state.rawBuffer = rebuilt.buffer.slice(rebuilt.byteOffset, rebuilt.byteOffset + rebuilt.byteLength);
+    var blob = new Blob([rebuilt], { type: 'model/gltf-binary' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = state.fileName + '_billboard.glb';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    setStatus('已导出：' + bbTargets.length + ' 个网格写入 Billboard 标记（' + bbModeLabel(mode) + '，billboardMode=' + mode + '）');
+  }
+
   /* ---------------- 工具 ---------------- */
   function setLoading(on, text) {
     $('loading').classList.toggle('hidden', !on);
@@ -584,12 +941,80 @@
   $('showGrid').addEventListener('change', function () {
     if (state.grid) state.grid.visible = this.checked;
   });
+  $('btnDoubleSide').addEventListener('click', function () { setAllDoubleSided(true); });
+  $('btnSingleSide').addEventListener('click', function () { setAllDoubleSided(false); });
+  $('btnFlipFaces').addEventListener('click', flipFaceOrientation);
+  $('btnBBMatch').addEventListener('click', doMatchBillboard);
+  $('bbExport').addEventListener('click', exportBillboardGLB);
+  $('bbPreview').addEventListener('change', function () { toggleBillboardPreview(this.checked); });
+  $('bbPrefix').addEventListener('input', function () {
+    bbTargets = []; $('bbExport').disabled = true;
+    collectBillboardObjs(); // 前缀变化时同步重建预览目标并自动开启
+    if (state.json && typeof doMatchBillboard === 'function') doMatchBillboard();
+  });
+  $('btnGetViewer').addEventListener('click', function () {
+    var html = (typeof VIEWER_HTML !== 'undefined' && VIEWER_HTML) ? VIEWER_HTML : '';
+    if (!html) { setStatus('查看器模板未内嵌'); return; }
+    var blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url; a.download = 'Billboard查看器.html';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    setStatus('已下载：Billboard查看器.html（拖入带 BB_ 前缀的 GLB 即可预览）');
+  });
   $('btnExportPreset').addEventListener('click', exportPreset);
   $('btnImportPreset').addEventListener('click', function () { $('presetInput').click(); });
   $('presetInput').addEventListener('change', function (e) {
     importPreset(e.target.files[0]);
     e.target.value = '';
   });
+
+  /* ---------------- 模块间可拖动分隔条 ---------------- */
+  (function initPanelResizers() {
+    var KEY = 'glbEditor_panelHeights_v1';
+    var saved = {};
+    try { saved = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) {}
+    var rzs = document.querySelectorAll('.panel-resizer');
+    for (var i = 0; i < rzs.length; i++) {
+      (function (rz) {
+        var targetId = rz.getAttribute('data-target');
+        var panel = $(targetId);
+        if (!panel) return;
+        // 恢复上次保存的高度
+        if (typeof saved[targetId] === 'number' && saved[targetId] > 34) {
+          panel.style.flex = '0 0 ' + saved[targetId] + 'px';
+          panel.style.height = saved[targetId] + 'px';
+        }
+        rz.addEventListener('mousedown', function (e) {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          var startY = e.clientY;
+          var startH = panel.getBoundingClientRect().height;
+          rz.classList.add('dragging');
+          document.body.classList.add('resizing');
+          function onMove(ev) {
+            var h = startH + (startY - ev.clientY);   // 向上拖 = 增高
+            if (h < 34) h = 34;
+            var maxH = Math.max(240, window.innerHeight - 140);
+            if (h > maxH) h = maxH;
+            panel.style.flex = '0 0 ' + h + 'px';
+            panel.style.height = h + 'px';
+          }
+          function onUp() {
+            document.removeEventListener('mousemove', onMove);
+            document.removeEventListener('mouseup', onUp);
+            rz.classList.remove('dragging');
+            document.body.classList.remove('resizing');
+            saved[targetId] = panel.getBoundingClientRect().height;
+            try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e2) {}
+          }
+          document.addEventListener('mousemove', onMove);
+          document.addEventListener('mouseup', onUp);
+        });
+      })(rzs[i]);
+    }
+  })();
 
   var vp = $('viewport');
   ['dragenter', 'dragover'].forEach(function (ev) {

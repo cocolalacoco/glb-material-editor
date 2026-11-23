@@ -1,6 +1,8 @@
 .workbuddy/
 *.glb
 *.GLB
+*.rar
+*.zip
 __pycache__/
 *.pyc
 .DS_Store
